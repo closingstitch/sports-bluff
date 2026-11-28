@@ -27,7 +27,10 @@ const norm = s => String(s || '')
 async function get(path) {
     const r = await fetch(
         'https://site.api.espn.com/apis/site/v2/sports/' + path,
-        { signal: AbortSignal.timeout(6500) }
+        {
+            signal: AbortSignal.timeout(6500),
+            redirect: 'error'
+        }
     );
 
     if (!r.ok) throw Error('HTTP ' + r.status);
@@ -36,6 +39,7 @@ async function get(path) {
 }
 
 async function espnMatches(sport, teams) {
+
     if (!teams.length || !paths[sport]) return [];
 
     const year = new Date().getUTCFullYear();
@@ -52,6 +56,8 @@ async function espnMatches(sport, teams) {
             )
         }))
     );
+
+    let remaining = 24;
 
     return Promise.all(teams.map(async name => {
 
@@ -73,18 +79,28 @@ async function espnMatches(sport, teams) {
                 : []
         );
 
+        const jobs = candidates.slice(0, 1)
+            .flatMap(({path, t}) =>
+                [year, year - 1, year + 1]
+                    .map(y => ({path, t, y}))
+            );
+
+        const allowed = jobs.filter(() => {
+            if (remaining <= 0) return false;
+            remaining--;
+            return true;
+        });
+
         const schedules = await Promise.allSettled(
-            candidates.slice(0, 3).flatMap(({path, t}) =>
-                [year, year - 1, year + 1].map(async y => ({
-                    path,
-                    events: (
-                        await get(
-                            path + '/teams/' + t.id +
-                            '/schedule?season=' + y
-                        )
-                    ).events || []
-                }))
-            )
+            allowed.map(async ({path, t, y}) => ({
+                path,
+                events: (
+                    await get(
+                        path + '/teams/' + t.id +
+                        '/schedule?season=' + y
+                    )
+                ).events || []
+            }))
         );
 
         const events = schedules.flatMap(r =>
@@ -105,7 +121,7 @@ async function espnMatches(sport, teams) {
                 e.competitions?.[0]?.status?.type?.completed ||
                 e.status?.type?.completed
             ) &&
-            e.competitions[0].competitors?.every(
+            e.competitions?.[0]?.competitors?.every(
                 c => c.score != null
             )
         ).sort((a, b) =>
@@ -140,7 +156,10 @@ async function espnMatches(sport, teams) {
 
         let details = null;
 
-        if (last) {
+        if (last && remaining > 0) {
+
+            remaining--;
+
             try {
                 const d = await get(
                     last.path + '/summary?event=' + last.id
@@ -157,7 +176,7 @@ async function espnMatches(sport, teams) {
                         description: d.article.description,
                         story: d.article.story
                             ?.replace(/<[^>]*>/g, ' ')
-                            ?.slice(0, 8000)
+                            ?.slice(0, 12000)
                     } : null
                 };
 
@@ -186,10 +205,11 @@ async function espnMatches(sport, teams) {
 }
 
 export async function onRequestGet({request}) {
+
     const q = new URL(request.url).searchParams;
 
     return Response.json({
-        version: 15,
+        version: 16,
         fixtures: await matches(
             q.get('sport') || 'NRL',
             (q.get('teams') || 'Broncos')
@@ -201,37 +221,43 @@ export async function onRequestGet({request}) {
 
 export async function matches(sport, teams) {
 
+    if (!teams.length) return [];
+
     if (sport !== 'NRL') {
         return espnMatches(sport, teams);
     }
 
-    const year = new Date().getUTCFullYear();
+    const now = new Date();
+    const year = now.getUTCFullYear();
+    const month = now.getUTCMonth() + 1;
+
     const errors = [];
     const games = new Map();
-    const cache = caches.default;
+
+    let requestCount = 0;
+    const maxRequests = 20;
 
     async function round(y, r) {
+
+        if (requestCount >= maxRequests) return;
+
+        requestCount++;
 
         const url =
             `https://www.nrl.com/draw/data?competition=111&round=${r}&season=${y}`;
 
-        const key = new Request(url);
+        const response = await fetch(url, {
+            signal: AbortSignal.timeout(6000),
+            redirect: 'error'
+        });
 
-        let response = await cache.match(key);
-
-        if (!response) {
-            response = await fetch(url, {
-                signal: AbortSignal.timeout(8000)
-            });
-
-            if (!response.ok) {
-                throw Error(
-                    `Round ${r}, ${y}: HTTP ${response.status}`
-                );
-            }
+        if (!response.ok) {
+            throw Error(
+                `Round ${r}, ${y}: HTTP ${response.status}`
+            );
         }
 
-        const data = await response.clone().json();
+        const data = await response.json();
 
         if (!Array.isArray(data.fixtures)) {
             throw Error(
@@ -239,24 +265,29 @@ export async function matches(sport, teams) {
             );
         }
 
-        await cache.put(
-            key,
-            new Response(JSON.stringify(data), {
-                headers: {
-                    'Cache-Control': 'public,max-age=21600'
-                }
-            })
-        ).catch(() => {});
-
         for (const f of data.fixtures) {
 
             const h = f.homeTeam;
             const a = f.awayTeam;
-            const date = f.clock?.kickOffTimeLong;
+
+            const date =
+                f.clock?.kickOffTimeLong ||
+                f.kickOffTime ||
+                f.kickOffTimeLong;
+
+            const home =
+                h?.nickName ||
+                h?.nickname ||
+                h?.name;
+
+            const away =
+                a?.nickName ||
+                a?.nickname ||
+                a?.name;
 
             if (
-                !h?.nickName ||
-                !a?.nickName ||
+                !home ||
+                !away ||
                 !Number.isFinite(Date.parse(date))
             ) continue;
 
@@ -266,12 +297,24 @@ export async function matches(sport, teams) {
             ).href;
 
             const state = String(
-                f.matchState || f.matchMode || ''
+                f.matchState ||
+                f.matchMode ||
+                f.clock?.matchState ||
+                ''
             ).toLowerCase();
 
-            const final =
-                /^(fulltime|full time|final|completed|finished|post|postmatch)$/
-                .test(state.replace(/[-_]/g, ' '));
+            const cleanState = state
+                .replace(/[^a-z]/g, '');
+
+            const final = [
+                'fulltime',
+                'final',
+                'completed',
+                'finished',
+                'post',
+                'postmatch',
+                'complete'
+            ].includes(cleanState);
 
             const valid = x =>
                 x !== null &&
@@ -279,41 +322,135 @@ export async function matches(sport, teams) {
                 x !== '' &&
                 Number.isFinite(Number(x));
 
-            games.set(link + date, {
-                id: link,
-                date,
-                title: h.nickName + ' v ' + a.nickName,
-                score: [
-                    {
-                        team: h.nickName,
-                        score: h.score
-                    },
-                    {
-                        team: a.nickName,
-                        score: a.score
-                    }
-                ],
-                link,
-                path: 'nrl',
-                final:
-                    final &&
-                    valid(h.score) &&
-                    valid(a.score),
-                state
-            });
+            const homeScore = h.score;
+            const awayScore = a.score;
+
+            games.set(
+                link + date + home + away,
+                {
+                    id: link,
+                    date,
+                    title: home + ' v ' + away,
+                    score: [
+                        {
+                            team: home,
+                            score: homeScore
+                        },
+                        {
+                            team: away,
+                            score: awayScore
+                        }
+                    ],
+                    link,
+                    path: 'nrl',
+                    final:
+                        final &&
+                        valid(homeScore) &&
+                        valid(awayScore),
+                    state
+                }
+            );
         }
     }
 
+    const aliases = {
+        broncos: ['brisbanebroncos', 'broncos'],
+        dolphins: ['dolphins', 'redcliffedolphins'],
+        titans: ['goldcoasttitans', 'titans'],
+        cowboys: ['northqueenslandcowboys', 'cowboys'],
+        storm: ['melbournestorm', 'storm'],
+        roosters: ['sydneyroosters', 'roosters'],
+        warriors: ['newzealandwarriors', 'warriors'],
+        panthers: ['penrithpanthers', 'panthers'],
+        bulldogs: ['canterburybankstownbulldogs', 'bulldogs'],
+        sharks: ['cronullasutherlandsharks', 'sharks'],
+        raiders: ['canberraraiders', 'raiders'],
+        knights: ['newcastleknights', 'knights'],
+        eels: ['parramattaeels', 'eels'],
+        rabbitohs: ['southsydneyrabbitohs', 'rabbitohs'],
+        dragons: ['stgeorgeillawarradragons', 'dragons'],
+        se aeagles: []
+    };
+
+    // Additional club aliases.
+    aliases.seaeagles = [
+        'manlywarringahseaeagles',
+        'manlyseaeagles',
+        'seaeagles'
+    ];
+
+    aliases.weststigers = [
+        'weststigers',
+        'tigers'
+    ];
+
+    function sameTeam(a, b) {
+
+        const x = norm(a);
+        const y = norm(b);
+
+        if (x === y) return true;
+
+        return Object.values(aliases).some(list =>
+            list.includes(x) && list.includes(y)
+        );
+    }
+
+    function relevantGames(name) {
+
+        return [...games.values()].filter(g =>
+            g.score.some(t => sameTeam(t.team, name))
+        );
+    }
+
+    function hasLast(name) {
+
+        return relevantGames(name).some(g =>
+            g.final &&
+            Date.parse(g.date) < Date.now()
+        );
+    }
+
+    // Estimate the current round using the season calendar.
+    // During the off-season, start with the finals.
+
+    let startRound;
+
+    if (month <= 2) {
+        startRound = 31;
+    } else if (month >= 10) {
+        startRound = 31;
+    } else {
+        const seasonStart = Date.UTC(year, 2, 1);
+
+        startRound = Math.min(
+            31,
+            Math.max(
+                1,
+                Math.floor(
+                    (Date.now() - seasonStart) /
+                    (7 * 86400000)
+                ) + 2
+            )
+        );
+    }
+
+    const searchYear =
+        month <= 2 ? year - 1 : year;
+
     const rounds = Array.from(
-        {length: 31},
-        (_, i) => i + 1
+        {length: Math.min(startRound, 12)},
+        (_, i) => startRound - i
     );
 
-    for (let i = 0; i < rounds.length; i += 6) {
+    // Search backwards in small batches.
+    // Stop once all selected teams have a completed game.
+
+    for (let i = 0; i < rounds.length; i += 3) {
 
         const batch = await Promise.allSettled(
-            rounds.slice(i, i + 6).map(r =>
-                round(year, r)
+            rounds.slice(i, i + 3).map(r =>
+                round(searchYear, r)
             )
         );
 
@@ -322,15 +459,37 @@ export async function matches(sport, teams) {
                 .filter(x => x.status === 'rejected')
                 .map(x => String(x.reason))
         );
+
+        if (teams.every(hasLast)) break;
     }
+
+    // Look for upcoming fixtures without fetching
+    // the entire season.
+
+    const upcomingRounds =
+        month >= 10 || month <= 2
+            ? [1, 2]
+            : [startRound + 1, startRound + 2]
+                .filter(r => r <= 31);
+
+    const upcomingYear =
+        month >= 10 ? year + 1 : year;
+
+    const upcomingResults = await Promise.allSettled(
+        upcomingRounds.map(r =>
+            round(upcomingYear, r)
+        )
+    );
+
+    errors.push(
+        ...upcomingResults
+            .filter(x => x.status === 'rejected')
+            .map(x => String(x.reason))
+    );
 
     return Promise.all(teams.map(async name => {
 
-        const relevant = [...games.values()].filter(g =>
-            g.score.some(t =>
-                norm(t.team) === norm(name)
-            )
-        );
+        const relevant = relevantGames(name);
 
         const last = relevant.filter(g =>
             g.final &&
@@ -347,47 +506,56 @@ export async function matches(sport, teams) {
         )[0] || null;
 
         let details = null;
+        let detailError = null;
 
-        if (last) {
+        if (
+            last &&
+            last.link !== 'https://www.nrl.com/draw/' &&
+            requestCount < maxRequests
+        ) {
+
+            requestCount++;
+
             try {
+
                 const res = await fetch(last.link, {
-                    signal: AbortSignal.timeout(8000)
+                    signal: AbortSignal.timeout(6000),
+                    redirect: 'error'
                 });
 
-                if (res.ok) {
-
-                    const html = await res.text();
-
-                    const paragraphs = [
-                        ...html.matchAll(
-                            /<p\b[^>]*>([\s\S]*?)<\/p>/gi
-                        )
-                    ].map(m =>
-                        m[1]
-                            .replace(/<[^>]*>/g, ' ')
-                            .replace(/&amp;/g, '&')
-                            .trim()
-                    ).filter(t => t.length > 60);
-
-                    details = {
-                        article: {
-                            story: paragraphs
-                                .join('\n')
-                                .slice(0, 12000)
-                        },
-                        source: last.link
-                    };
+                if (!res.ok) {
+                    throw Error('HTTP ' + res.status);
                 }
 
-            } catch {}
-        }
+                const html = await res.text();
 
-        if (!last) {
-            const fallback = (
-                await espnMatches(sport, [name])
-            )[0];
+                const paragraphs = [
+                    ...html.matchAll(
+                        /<p\b[^>]*>([\s\S]*?)<\/p>/gi
+                    )
+                ].map(m =>
+                    m[1]
+                        .replace(/<[^>]*>/g, ' ')
+                        .replace(/&amp;/g, '&')
+                        .replace(/&#39;/g, "'")
+                        .replace(/&quot;/g, '"')
+                        .replace(/\s+/g, ' ')
+                        .trim()
+                ).filter(t => t.length > 60);
 
-            if (fallback?.last) return fallback;
+                details = {
+                    article: {
+                        headline: last.title,
+                        story: paragraphs
+                            .join('\n')
+                            .slice(0, 12000)
+                    },
+                    source: last.link
+                };
+
+            } catch (e) {
+                detailError = String(e);
+            }
         }
 
         return {
@@ -398,9 +566,16 @@ export async function matches(sport, teams) {
             diagnostics: {
                 provider: 'NRL official draw',
                 events: relevant.length,
+                totalEvents: games.size,
                 states: [
-                    ...new Set(relevant.map(g => g.state))
+                    ...new Set(
+                        relevant.map(g => g.state)
+                    )
                 ],
+                roundsSearched: rounds,
+                requestCount,
+                maxRequests,
+                detailError,
                 scheduleErrors: errors
             }
         };
