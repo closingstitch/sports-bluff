@@ -5,3 +5,4 @@ Upload all files (including functions/api/news.js) to the root of a GitHub repos
 Pink theme. Direct news links remain available even if the backend fails.
 
 V4: Inclusive tagline, manually confirmed event dates with 90-day countdowns, and next-match research links. No automated fixture or prediction provider is configured.
+Backend deployment update v5.1
